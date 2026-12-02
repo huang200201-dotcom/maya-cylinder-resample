@@ -73,6 +73,8 @@ class FakeScene:
             "uv": {"value": True}, "uv_policy": {"select": 1}, "hard": {"value": True},
             "compare": {"value": False, "enable": False},
             "beside": {"value": False}, "preview": {}, "region": {},
+            "original": {"label": "原段数"}, "source_info": {"label": ""},
+            "shape_info": {"label": ""}, "mode_hint": {"label": ""},
             "keep": {"enable": False}, "cancel": {"enable": False}, "status": {},
         }
         self.selection = None
@@ -225,7 +227,7 @@ def load_session_type(return_module=False):
     cmds = types.ModuleType("maya.cmds")
     for name in ("undoInfo", "objExists", "getAttr", "setAttr", "delete", "select", "control"):
         setattr(cmds, name, lambda *args, _name=name, **kwargs: getattr(SCENE, _name)(*args, **kwargs))
-    for name in ("checkBox", "radioButtonGrp", "intSliderGrp", "button", "scrollField"):
+    for name in ("checkBox", "radioButtonGrp", "intSliderGrp", "button", "scrollField", "text"):
         setattr(cmds, name, lambda *args, **kwargs: SCENE.ui_value(*args, **kwargs))
     cmds.warning = lambda message: SCENE.warnings.append(message)
     cmds.referenceQuery = lambda path, **kwargs: SCENE.find(path).referenced
@@ -699,14 +701,37 @@ class SessionStateTests(unittest.TestCase):
         self.assertFalse(self.source.attrs["visibility"])
 
     def test_set_exact_count_clamps_and_updates_slider(self):
-        self.session.read_selection()
         with patch.object(self.ui_module.cmds, "optionVar", lambda **kwargs: None, create=True):
+            # Works even before analyzing a mesh, including new 4 and 6 presets.
+            self.session.set_exact_count(6)
+            self.assertEqual(SCENE.controls["count"]["value"], 6)
+            self.session.set_exact_count(4)
+            self.assertEqual(SCENE.controls["count"]["value"], 4)
+            self.session.read_selection()
+            # Analyzing a 12-segment mesh must NOT overwrite the user's target count (4).
+            self.assertEqual(SCENE.controls["count"]["value"], 4)
+            self.assertIn("原段数：12 段", SCENE.controls["source_info"]["label"])
+            self.assertEqual(SCENE.controls["original"]["label"], "原段数 (12)")
             self.session.set_exact_count(24)
             self.assertEqual(SCENE.controls["count"]["value"], 24)
             self.session.set_exact_count(1)
             self.assertEqual(SCENE.controls["count"]["value"], 3)
             self.session.set_exact_count(9999)
             self.assertEqual(SCENE.controls["count"]["value"], 4096)
+
+    def test_presets_include_four_and_six_and_modes_include_smooth(self):
+        self.assertEqual(self.ui_module.PRESET_COUNTS, (4, 6, 8, 12, 16, 24, 32))
+        self.assertEqual(self.ui_module.MODES, ("contour", "uniform", "circle", "smooth"))
+        saved = []
+        with patch.object(self.ui_module.cmds, "optionVar", lambda **kwargs: saved.append(kwargs), create=True):
+            self.session.read_selection()
+            SCENE.controls["mode"]["select"] = 4
+            self.session.params_changed()
+            self.assertIn("曲线平滑", SCENE.controls["mode_hint"]["label"])
+            self.assertIn({"intValue": ("CylinderResampleCount", 18)}, saved)
+            self.session.scene_changed()
+            self.assertEqual(SCENE.controls["source_info"]["label"], "当前模型：未分析")
+            self.assertEqual(SCENE.controls["original"]["label"], "原段数")
 
 
 if __name__ == "__main__":

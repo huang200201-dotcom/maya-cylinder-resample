@@ -1,6 +1,6 @@
 """Cylinder Resample, a Maya 2022-2027 modeling tool (Python 3)."""
 
-__version__ = "0.5.2"
+__version__ = "0.6.0"
 
 
 def show():

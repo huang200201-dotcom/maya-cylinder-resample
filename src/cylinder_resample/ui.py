@@ -10,7 +10,14 @@ from .compat import ensure_supported
 
 
 WINDOW = "CylinderResampleWindow"
-MODES = ("contour", "uniform", "circle")
+MODES = ("contour", "uniform", "circle", "smooth")
+PRESET_COUNTS = (4, 6, 8, 12, 16, 24, 32)
+MODE_HINTS = {
+    "contour": "保留原轮廓：增段固定全部旧角点；适合带倒角、棱角且不希望移动原顶点的模型。",
+    "uniform": "均匀重采样：沿原多边形折线按世界弧长均匀分布；适合原布线疏密不均的模型。",
+    "circle": "圆形拟合：每圈独立拟合正圆并按角度重采样，无折线内缩；适合近圆截面（偏差 ≤ 2.5%）。",
+    "smooth": "曲线平滑：3D 向心样条平滑采样，兼容椭圆、异形或非共面截面，增减段均无折线内缩。",
+}
 UV_POLICIES = ("adaptive", "strict")
 _SESSION = None
 _UPDATING = False
@@ -20,6 +27,7 @@ class Session:
     def __init__(self):
         self.snapshot = None
         self.analysis = None
+        self.shape_diagnostics = None
         self._constraint_analysis = None
         self._constraint_snapshot = None
         self._constraint_topology = None
@@ -35,6 +43,60 @@ class Session:
             cmds.scrollField(self.controls["status"], edit=True, text=text)
         if error:
             cmds.warning(text)
+
+    def _set_text(self, key, label):
+        name = self.controls.get(key, "")
+        if name and cmds.control(name, exists=True):
+            cmds.text(name, edit=True, label=label)
+
+    def _update_source_banner(self):
+        if not self.snapshot or not self.analysis:
+            self._set_text("source_info", "当前模型：未分析")
+            self._set_text("shape_info", "边模式下选择一条完整圆周边环并点击“分析选中边环”。")
+            if cmds.control(self.controls.get("original", ""), exists=True):
+                cmds.button(self.controls["original"], edit=True, label="原段数")
+            return
+        try:
+            shape = adapter.live_shape(self.snapshot)
+            mesh_name = shape.split("|")[-2] if "|" in shape else shape
+        except Exception:
+            mesh_name = self.snapshot.get("transform", "").split("|")[-1] or "未知模型"
+        source_count = self.analysis["source_count"]
+        ring_count = len(self.analysis["rings"])
+        face_count = len(self.analysis["face_ids"])
+        self._set_text(
+            "source_info",
+            "当前模型：{}   |   原段数：{} 段   |   截面：{} 圈   |   面数：{}".format(
+                mesh_name, source_count, ring_count, face_count))
+        if cmds.control(self.controls.get("original", ""), exists=True):
+            cmds.button(self.controls["original"], edit=True, label="原段数 ({})".format(source_count))
+        diag = self.shape_diagnostics
+        if diag:
+            if diag["circle_compatible"]:
+                self._set_text(
+                    "shape_info",
+                    "截面特征：近正圆（圆度偏差 {:.2f}%），适合“圆形拟合”或“曲线平滑”。".format(
+                        diag["max_radial_deviation"] * 100.0))
+            else:
+                self._set_text(
+                    "shape_info",
+                    "截面特征：非正圆 / 非共面（圆度偏差 {:.1f}%，离面 {:.1f}%），建议“曲线平滑”或“均匀重采样”。".format(
+                        diag["max_radial_deviation"] * 100.0, diag["max_plane_deviation"] * 100.0))
+        else:
+            self._set_text("shape_info", "已分析圆周拓扑；可在下方独立设置目标段数并预览。")
+
+    def _update_mode_hint(self):
+        mode = MODES[cmds.radioButtonGrp(self.controls["mode"], query=True, select=True) - 1]
+        hint = MODE_HINTS[mode]
+        if self.analysis:
+            count = cmds.intSliderGrp(self.controls["count"], query=True, value=True)
+            source = self.analysis["source_count"]
+            if mode == "contour" and count < source:
+                hint = "保留原轮廓（当前为减段）：沿原折线弧长采样；若希望减段更圆润无内缩，可选圆形拟合或曲线平滑。"
+            elif mode == "circle" and self.shape_diagnostics and not self.shape_diagnostics["circle_compatible"]:
+                hint = "圆形拟合：当前模型圆度偏差 {:.1f}% 超出 2.5% 阈值，建议切换“曲线平滑”。".format(
+                    self.shape_diagnostics["max_radial_deviation"] * 100.0)
+        self._set_text("mode_hint", hint)
 
     def run(self, action):
         if self._busy or _UPDATING:
@@ -159,10 +221,14 @@ class Session:
         if mode == "circle" and constraints["protected_count"] > 1 and not constraints.get("transfer_required"):
             details.append("圆形拟合：{} 个边界位置固定，等角度分段受各区间可分段数限制。".format(
                 constraints["protected_count"]))
+        if mode == "circle" and self.shape_diagnostics and not self.shape_diagnostics["circle_compatible"]:
+            details.insert(0, "提示：当前模型最大圆度偏差 {:.1f}%（离面 {:.1f}%），超出圆形拟合阈值，建议改用“曲线平滑”。".format(
+                self.shape_diagnostics["max_radial_deviation"] * 100.0,
+                self.shape_diagnostics["max_plane_deviation"] * 100.0))
         columns_label = "材质与硬边固定列" if constraints.get("transfer_required") else "约束列"
-        return "{}\n圆周：{} 段    截面：{} 圈    处理面数：{}\n{}：{}    最低目标段数：{}\nUV 接缝：{}    材质边界：{}    硬边：{}（列，可重叠）\n{}".format(
+        return "{}\n原圆周：{} 段 → 目标：{} 段    截面：{} 圈    处理面数：{}\n{}：{}    最低目标段数：{}\nUV 接缝：{}    材质边界：{}    硬边：{}（列，可重叠）\n{}".format(
             shape.split("|")[-2] if "|" in shape else shape,
-            self.analysis["source_count"], len(self.analysis["rings"]),
+            self.analysis["source_count"], count, len(self.analysis["rings"]),
             len(self.analysis["face_ids"]), columns_label, constraints["protected_count"],
             constraints["minimum_count"], constraints.get("uv_count", 0),
             constraints.get("material_count", 0), constraints.get("hard_count", 0),
@@ -186,17 +252,20 @@ class Session:
             raise adapter.ToolError("不能直接分析当前预览模型，请先保留或取消预览，再选择原模型边环。")
         analysis = adapter.analyze(snapshot)
         constraints = adapter.analyze_constraints(snapshot, analysis, include_uvs=self._params()[2])
+        inspect_fn = getattr(adapter, "inspect_shapes", None)
+        shape_diagnostics = inspect_fn(snapshot, analysis) if callable(inspect_fn) else None
         self.cancel(silent=True)
         self.snapshot, self.analysis = snapshot, analysis
+        self.shape_diagnostics = shape_diagnostics
         self._constraint_analysis = constraints
         self._constraint_snapshot, self._constraint_topology = snapshot, analysis
         self.source_handle = snapshot.get("shape_handle") or adapter.om.MObjectHandle(adapter._dag(snapshot["shape"]).node())
         self.source_baseline = bool(cmds.getAttr(adapter.live_shape(snapshot) + ".visibility"))
-        cmds.intSliderGrp(self.controls["count"], edit=True, value=analysis["source_count"])
-        for key in ("preview", "region", "original", "half", "double",
-                    "preset_8", "preset_12", "preset_16", "preset_24", "preset_32"):
+        for key in ("preview", "region", "original", "half", "double"):
             if key in self.controls:
                 cmds.button(self.controls[key], edit=True, enable=True)
+        self._update_source_banner()
+        self._update_mode_hint()
         self.message(self._summary())
 
     def highlight(self):
@@ -210,12 +279,13 @@ class Session:
             self.params_changed()
 
     def set_exact_count(self, count):
-        if self.analysis:
-            value = min(4096, max(3, int(count)))
-            cmds.intSliderGrp(self.controls["count"], edit=True, value=value)
-            self.params_changed()
+        value = min(4096, max(3, int(count)))
+        cmds.intSliderGrp(self.controls["count"], edit=True, value=value)
+        self.params_changed()
 
     def params_changed(self):
+        count = cmds.intSliderGrp(self.controls["count"], query=True, value=True)
+        cmds.optionVar(intValue=("CylinderResampleCount", int(count)))
         for key, name in (("uv", "CylinderResampleUV"), ("hard", "CylinderResampleHard"),
                           ("beside", "CylinderResampleBeside")):
             cmds.optionVar(intValue=(name, int(cmds.checkBox(self.controls[key], query=True, value=True))))
@@ -223,6 +293,7 @@ class Session:
         policy = self.controls["uv_policy"]
         cmds.radioButtonGrp(policy, edit=True, enable=cmds.checkBox(self.controls["uv"], query=True, value=True))
         cmds.optionVar(intValue=("CylinderResampleUVPolicy", cmds.radioButtonGrp(policy, query=True, select=True)))
+        self._update_mode_hint()
         text = self._summary()
         if self._preview_node():
             text += "\n参数已更改，当前预览尚未更新。"
@@ -342,13 +413,15 @@ class Session:
 
     def scene_changed(self):
         self.preview_records = []
-        self.snapshot = self.analysis = self.source_handle = self.source_baseline = None
+        self.snapshot = self.analysis = self.shape_diagnostics = None
+        self.source_handle = self.source_baseline = None
         self._constraint_analysis = self._constraint_snapshot = self._constraint_topology = None
         self._preview_controls(False)
-        for key in ("preview", "region", "original", "half", "double",
-                    "preset_8", "preset_12", "preset_16", "preset_24", "preset_32"):
+        for key in ("preview", "region", "original", "half", "double"):
             if cmds.control(self.controls.get(key, ""), exists=True):
                 cmds.button(self.controls[key], edit=True, enable=False)
+        self._update_source_banner()
+        self._update_mode_hint()
         self.message("等待分析")
 
     def close(self):
@@ -367,39 +440,62 @@ class Session:
 
     def make_window(self):
         year = ensure_supported()
-        cmds.window(WINDOW, title="圆柱重分段 {} | Maya {}".format(__version__, year), widthHeight=(480, 725), sizeable=True)
+        cmds.window(WINDOW, title="圆柱重分段 {} | Maya {}".format(__version__, year), widthHeight=(490, 780), sizeable=True)
         cmds.scrollLayout(childResizable=True)
-        cmds.columnLayout(adjustableColumn=True, rowSpacing=10, columnAttach=("both", 12))
+        cmds.columnLayout(adjustableColumn=True, rowSpacing=8, columnAttach=("both", 12))
         cmds.separator(height=6, style="none")
         cmds.text(label="圆柱重分段", align="left", font="boldLabelFont")
-        cmds.rowLayout(numberOfColumns=2, adjustableColumn=1, columnWidth2=(300, 110), columnAttach2=("both", "both"))
+        cmds.rowLayout(numberOfColumns=2, adjustableColumn=1, columnWidth2=(310, 110), columnAttach2=("both", "both"))
         cmds.button(label="分析选中边环", height=32, annotation="边模式下选择一条完整的圆周边环，然后分析。",
                     command=lambda *_: self.run(self.read_selection))
         self.controls["region"] = cmds.button(label="选中处理范围", height=32, enable=False,
                                               command=lambda *_: self.run(self.highlight))
         cmds.setParent("..")
+        self.controls["source_info"] = cmds.text(label="当前模型：未分析", align="left", font="boldLabelFont")
+        self.controls["shape_info"] = cmds.text(
+            label="边模式下选择一条完整圆周边环并点击“分析选中边环”。",
+            align="left", wordWrap=True, font="smallPlainLabelFont")
         cmds.separator(style="in", height=8)
+        initial_count = min(4096, max(3, int(self._preference("CylinderResampleCount", 12))))
         self.controls["count"] = cmds.intSliderGrp(label="目标段数", field=True, minValue=3, maxValue=128,
-                                                   fieldMinValue=3, fieldMaxValue=4096, value=16,
-                                                   columnWidth3=(72, 60, 260), adjustableColumn=3,
+                                                   fieldMinValue=3, fieldMaxValue=4096, value=initial_count,
+                                                   columnWidth3=(72, 60, 270), adjustableColumn=3,
+                                                   annotation="独立于原模型段数；重新分析其他模型时保持当前目标段数。",
                                                    changeCommand=lambda *_: self.run(self.params_changed))
-        cmds.rowLayout(numberOfColumns=3, columnWidth3=(140, 140, 140), adjustableColumn=3)
+        cmds.rowLayout(numberOfColumns=3, columnWidth3=(145, 145, 145), adjustableColumn=3)
         for key, label, factor in (("original", "原段数", 1), ("half", "减半", 0.5), ("double", "加倍", 2)):
             self.controls[key] = cmds.button(label=label, enable=False, height=26,
                                               command=lambda *_, f=factor: self.run(lambda: self.set_count(f)))
         cmds.setParent("..")
-        cmds.rowLayout(numberOfColumns=5, columnWidth5=(84, 84, 84, 84, 84), adjustableColumn=5)
-        for preset in (8, 12, 16, 24, 32):
-            self.controls["preset_{}".format(preset)] = cmds.button(
-                label="{} 段".format(preset), enable=False, height=24,
+        preset_form = cmds.formLayout(height=26)
+        preset_buttons = []
+        for preset in PRESET_COUNTS:
+            btn = cmds.button(
+                parent=preset_form, label="{} 段".format(preset), height=24,
                 command=lambda *_, value=preset: self.run(lambda: self.set_exact_count(value)))
+            self.controls["preset_{}".format(preset)] = btn
+            preset_buttons.append(btn)
+        total_presets = len(preset_buttons)
+        attach_form = []
+        attach_pos = []
+        for idx, btn in enumerate(preset_buttons):
+            attach_form.append((btn, "top", 0))
+            attach_form.append((btn, "bottom", 0))
+            left = int(round(idx * 100.0 / total_presets))
+            right = int(round((idx + 1) * 100.0 / total_presets))
+            attach_pos.append((btn, "left", 0 if idx == 0 else 2, left))
+            attach_pos.append((btn, "right", 0 if idx == total_presets - 1 else 2, right))
+        cmds.formLayout(preset_form, edit=True, attachForm=attach_form, attachPosition=attach_pos)
         cmds.setParent("..")
-        self.controls["mode"] = cmds.radioButtonGrp(numberOfRadioButtons=3,
-                                                     labelArray3=("保留原轮廓", "均匀重采样", "圆形拟合"),
-                                                     select=min(3, max(1, int(self._preference("CylinderResampleMode", 1)))),
-                                                     columnWidth3=(145, 145, 130),
-                                                     annotation="分段按所选边环分配，所有截面同步。",
+        selected_mode = min(len(MODES), max(1, int(self._preference("CylinderResampleMode", 4))))
+        self.controls["mode"] = cmds.radioButtonGrp(numberOfRadioButtons=4,
+                                                     labelArray4=("保留原轮廓", "均匀重采样", "圆形拟合", "曲线平滑"),
+                                                     select=selected_mode,
+                                                     columnWidth4=(108, 108, 108, 108),
+                                                     annotation="选择重采样几何方式；切换时下方会显示适用场景说明。",
                                                      changeCommand=lambda *_: self.run(self.params_changed))
+        self.controls["mode_hint"] = cmds.text(label=MODE_HINTS[MODES[selected_mode - 1]],
+                                               align="left", wordWrap=True, font="smallPlainLabelFont")
         keep_uv = bool(self._preference("CylinderResampleUV", 1))
         self.controls["uv"] = cmds.checkBox(label="保留 UV", value=keep_uv,
                                              annotation="保留所有 UV 集。关闭后结果无 UV，材质边界和硬边独立控制。",

@@ -41,7 +41,8 @@ def run():
                 seed.append((a, b))
         snapshot = adapter.snapshot_mesh(shape, seed)
         for mode, target, policy in (("contour", 24, "strict"), ("uniform", 20, "strict"),
-                                     ("circle", 12, "adaptive"), ("circle", 24, "strict")):
+                                     ("circle", 12, "adaptive"), ("smooth", 10, "adaptive"),
+                                     ("circle", 24, "strict")):
             built = adapter.build_result(snapshot, target, shape_mode=mode, uv_policy=policy)
             node = built["node"]
             created.append(om.MObjectHandle(adapter._dag(node).node()))

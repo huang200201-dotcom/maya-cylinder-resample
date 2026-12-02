@@ -210,6 +210,12 @@ def analyze(snapshot):
     return core.analyze_mesh(snapshot["points"], snapshot["faces"], snapshot["seed_edges"])
 
 
+def inspect_shapes(snapshot, analysis):
+    if not snapshot or not analysis or "points" not in snapshot or not analysis.get("rings"):
+        return None
+    return core.inspect_ring_shapes(snapshot["points"], analysis)
+
+
 def _planar_fan(snapshot, cap):
     points = snapshot["points"]
     center = points[cap["center"]]

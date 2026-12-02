@@ -589,6 +589,48 @@ class CylinderResampleTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             analyze_mesh(points, faces, seed)
 
+    def test_smooth_mode_handles_oval_nonplanar_and_reduces_chord_shrinkage(self):
+        # Oval cylinder (2:1 ellipse) rejected by circle mode succeeds cleanly in smooth mode.
+        points, faces, seed = cylinder(n=12)
+        oval = [(x * 2.0, y, z) for x, y, z in points]
+        uv_sets = strip_uvs(faces, n=12, seams=(0, 6))
+        result = resample_mesh(oval, faces, seed, 24, uv_sets, shape_mode="smooth")
+        self.assert_valid_mesh(result)
+        self.assert_outward(result)
+        for pt in output_ring(result):
+            # Normalized radius on 2:1 ellipse: hypot(x/2, y) == 1
+            elliptic_r = math.hypot(pt[0] / 2.0, pt[1])
+            self.assertAlmostEqual(elliptic_r, 1.0, delta=0.01)
+        # Non-planar wavy ring also succeeds in smooth mode.
+        wavy = [(x, y, z + 0.15 * math.sin(2 * math.atan2(y, x))) for x, y, z in points]
+        wavy_result = resample_mesh(wavy, faces, seed, 18, shape_mode="smooth")
+        self.assert_valid_mesh(wavy_result)
+        # Downsampling 8 -> 6: smooth avoids severe inward chord shrinkage compared to polyline.
+        p8, f8, s8 = cylinder(n=8)
+        smooth_6 = resample_mesh(p8, f8, s8, 6, shape_mode="smooth")
+        uniform_6 = resample_mesh(p8, f8, s8, 6, shape_mode="uniform")
+        smooth_min_r = min(math.hypot(pt[0], pt[1]) for pt in output_ring(smooth_6))
+        uniform_min_r = min(math.hypot(pt[0], pt[1]) for pt in output_ring(uniform_6))
+        self.assertGreater(smooth_min_r, 0.985)
+        self.assertGreater(smooth_min_r, uniform_min_r + 0.04)
+        # Triangle (n=3) upsampling works cleanly without division by zero.
+        p3, f3, s3 = cylinder(n=3)
+        self.assert_valid_mesh(resample_mesh(p3, f3, s3, 12, shape_mode="smooth"))
+
+    def test_inspect_ring_shapes_distinguishes_circle_oval_and_nonplanar(self):
+        from cylinder_resample.core import inspect_ring_shapes
+        points, faces, seed = cylinder(n=12)
+        analysis = analyze_mesh(points, faces, seed)
+        circ = inspect_ring_shapes(points, analysis)
+        self.assertTrue(circ["circle_compatible"])
+        self.assertEqual(circ["recommended_mode"], "circle")
+        self.assertLess(circ["max_radial_deviation"], 1e-6)
+        oval = [(x * 1.4, y, z) for x, y, z in points]
+        oval_diag = inspect_ring_shapes(oval, analysis)
+        self.assertFalse(oval_diag["circle_compatible"])
+        self.assertEqual(oval_diag["recommended_mode"], "smooth")
+        self.assertGreater(oval_diag["max_radial_deviation"], 0.1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

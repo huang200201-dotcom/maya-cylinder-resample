@@ -194,6 +194,54 @@ def _polyline_point(source, t):
             p0[2] * one_minus + p1[2] * fraction)
 
 
+def _catmull_rom_point(source, t):
+    """Evaluate a periodic centripetal Catmull-Rom spline (alpha = 0.5) on a closed ring."""
+    n = len(source)
+    floored = math.floor(t)
+    index = int(floored) % n
+    u = t - floored
+    p1 = source[index]
+    if u <= 1.0e-12:
+        return (p1[0], p1[1], p1[2])
+    p2 = source[(index + 1) % n]
+    if u >= 1.0 - 1.0e-12:
+        return (p2[0], p2[1], p2[2])
+    p0 = source[(index - 1) % n]
+    p3 = source[(index + 2) % n]
+    # Shift relative to p1 and scale by local span so extreme scene units stay finite.
+    d01 = _distance(p0, p1)
+    d12 = _distance(p1, p2)
+    d23 = _distance(p2, p3)
+    scale = max(d01, d12, d23)
+    if not math.isfinite(scale) or scale == 0.0:
+        return _polyline_point(source, t)
+    ox, oy, oz = p1[0], p1[1], p1[2]
+    q0 = ((p0[0] - ox) / scale, (p0[1] - oy) / scale, (p0[2] - oz) / scale)
+    q1 = (0.0, 0.0, 0.0)
+    q2 = ((p2[0] - ox) / scale, (p2[1] - oy) / scale, (p2[2] - oz) / scale)
+    q3 = ((p3[0] - ox) / scale, (p3[1] - oy) / scale, (p3[2] - oz) / scale)
+    s01 = math.sqrt(d01 / scale)
+    s12 = math.sqrt(d12 / scale)
+    s23 = math.sqrt(d23 / scale)
+    t1 = s01
+    t2 = t1 + s12
+    t3 = t2 + s23
+    tau = t1 + u * s12
+
+    def lerp(a, b, ta, tb):
+        w = (tau - ta) / (tb - ta)
+        omw = 1.0 - w
+        return (a[0] * omw + b[0] * w, a[1] * omw + b[1] * w, a[2] * omw + b[2] * w)
+
+    a1 = lerp(q0, q1, 0.0, t1)
+    a2 = lerp(q1, q2, t1, t2)
+    a3 = lerp(q2, q3, t2, t3)
+    b1 = lerp(a1, a2, 0.0, t2)
+    b2 = lerp(a2, a3, t1, t3)
+    c = lerp(b1, b2, t1, t2)
+    return (ox + scale * c[0], oy + scale * c[1], oz + scale * c[2])
+
+
 def _valid_face(face, points):
     p0 = points[face[0]]
     p0x, p0y, p0z = p0[0], p0[1], p0[2]
@@ -291,12 +339,12 @@ def _circle_sampler(ring_points, return_deltas=False):
     radial_dev = max(abs(math.hypot(x - cx, y - cy) - radius) for x, y in xy) / radius
     if radial_dev > 0.025:
         raise ResampleError(
-            "拟合圆形模式要求各圈接近圆形，半径偏差需小于 2.5%（当前最大 {:.2f}%）。请使用保留轮廓模式。".format(
+            "拟合圆形模式要求各圈接近圆形，半径偏差需小于 2.5%（当前最大 {:.2f}%）。请使用曲线平滑或保留轮廓模式。".format(
                 radial_dev * 100.0))
     plane_dev = max(abs(_dot(point, normal)) for point in local) / radius
     if plane_dev > 0.01:
         raise ResampleError(
-            "拟合圆形模式要求各圈近似共面，离面偏差需小于半径的 1%（当前最大 {:.2f}%）。请使用保留轮廓模式。".format(
+            "拟合圆形模式要求各圈近似共面，离面偏差需小于半径的 1%（当前最大 {:.2f}%）。请使用曲线平滑或保留轮廓模式。".format(
                 plane_dev * 100.0))
     angles = [math.atan2(y - cy, x - cx) for x, y in xy]
     deltas = [math.atan2(math.sin(angles[(i + 1) % n] - value), math.cos(angles[(i + 1) % n] - value)) for i, value in enumerate(angles)]
@@ -316,6 +364,77 @@ def _circle_sampler(ring_points, return_deltas=False):
     return (sample, deltas) if return_deltas else sample
 
 
+def inspect_ring_shapes(points, analysis):
+    """Measure ring circularity and planarity without modifying geometry or raising."""
+    max_radial = 0.0
+    max_plane = 0.0
+    circle_compatible = True
+    for ring in analysis["rings"]:
+        ring_points = [points[vertex] for vertex in ring]
+        n = len(ring_points)
+        origin = (math.fsum(p[0] for p in ring_points) / n,
+                  math.fsum(p[1] for p in ring_points) / n,
+                  math.fsum(p[2] for p in ring_points) / n)
+        scale = max(_distance(point, origin) for point in ring_points)
+        if not math.isfinite(scale) or scale == 0.0:
+            circle_compatible = False
+            continue
+        ox, oy, oz = origin
+        local = [((p[0] - ox) / scale, (p[1] - oy) / scale, (p[2] - oz) / scale)
+                 for p in ring_points]
+        nx = ny = nz = 0.0
+        for i in range(n):
+            ax, ay, az = local[i]
+            bx, by, bz = local[(i + 1) % n]
+            nx += ay * bz - az * by
+            ny += az * bx - ax * bz
+            nz += ax * by - ay * bx
+        try:
+            normal = _unit((nx, ny, nz))
+            best_proj, best_len = None, -1.0
+            for pt in local:
+                dn = _dot(pt, normal)
+                proj = (pt[0] - normal[0] * dn, pt[1] - normal[1] * dn, pt[2] - normal[2] * dn)
+                plen = _norm(proj)
+                if plen > best_len:
+                    best_len, best_proj = plen, proj
+            axis_x = _unit(best_proj)
+            axis_y = _cross(normal, axis_x)
+            xy = [(_dot(point, axis_x), _dot(point, axis_y)) for point in local]
+            chords = [math.hypot(xy[(i + 1) % n][0] - xy[i][0], xy[(i + 1) % n][1] - xy[i][1]) for i in range(n)]
+            weights = [0.5 * (chords[(i - 1) % n] + chords[i]) for i in range(n)]
+            rows = [(x, y, 1.0) for x, y in xy]
+            matrix = [[math.fsum(w * row[i] * row[j] for w, row in zip(weights, rows)) for j in range(3)] for i in range(3)]
+            values = [math.fsum(w * row[i] * (x * x + y * y) for w, row, (x, y) in zip(weights, rows, xy)) for i in range(3)]
+            a, b, c = _solve(matrix, values)
+        except ResampleError:
+            circle_compatible = False
+            continue
+        cx, cy = a / 2.0, b / 2.0
+        radius_squared = c + cx * cx + cy * cy
+        if radius_squared <= _EPS:
+            circle_compatible = False
+            continue
+        radius = math.sqrt(radius_squared)
+        radial_dev = max(abs(math.hypot(x - cx, y - cy) - radius) for x, y in xy) / radius
+        plane_dev = max(abs(_dot(point, normal)) for point in local) / radius
+        max_radial = max(max_radial, radial_dev)
+        max_plane = max(max_plane, plane_dev)
+        angles = [math.atan2(y - cy, x - cx) for x, y in xy]
+        deltas = [math.atan2(math.sin(angles[(i + 1) % n] - value), math.cos(angles[(i + 1) % n] - value))
+                  for i, value in enumerate(angles)]
+        if (radial_dev > 0.025 or plane_dev > 0.01
+                or any(value <= _EPS for value in deltas)
+                or abs(sum(deltas) - 2.0 * math.pi) > 0.01):
+            circle_compatible = False
+    return {
+        "circle_compatible": circle_compatible,
+        "max_radial_deviation": max_radial,
+        "max_plane_deviation": max_plane,
+        "recommended_mode": "circle" if circle_compatible else "smooth",
+    }
+
+
 def resample_mesh(points, faces, seed_edges, target_count, uv_sets=None,
                   shape_mode="contour", preserve_uvs=True, protected_columns=None,
                   metric_points=None, _analysis=None, uv_policy="strict", preferred_uv_set=None):
@@ -331,8 +450,8 @@ def resample_mesh(points, faces, seed_edges, target_count, uv_sets=None,
         raise ResampleError("目标段数必须是 3 到 4096 之间的整数。")
     if isinstance(target_count, bool) or target != target_count or not 3 <= target <= 4096:
         raise ResampleError("目标段数必须是 3 到 4096 之间的整数。")
-    if shape_mode not in ("contour", "uniform", "circle"):
-        raise ResampleError("请选择保留轮廓、均匀间距或拟合圆形模式。")
+    if shape_mode not in ("contour", "uniform", "circle", "smooth"):
+        raise ResampleError("请选择保留轮廓、均匀间距、拟合圆形或曲线平滑模式。")
     n = analysis["source_count"]
     if metric_points is not None and (len(metric_points) != len(points) or any(
             len(point) != 3 or not all(math.isfinite(float(x)) for x in point) for point in metric_points)):
@@ -385,6 +504,10 @@ def resample_mesh(points, faces, seed_edges, target_count, uv_sets=None,
             sampler = circle_samplers[ri]
             parameters = samples if ri == seed_index else _remap_ring_samples(
                 samples, protected, lengths, circle_lengths[ri])
+        elif shape_mode == "smooth":
+            def sampler(t, source=ring_points):
+                return _catmull_rom_point(source, t)
+            parameters = samples
         else:
             def sampler(t, source=ring_points):
                 return _polyline_point(source, t)
@@ -484,7 +607,8 @@ def resample_mesh(points, faces, seed_edges, target_count, uv_sets=None,
         measured_ring = [new_points[vertex] for vertex in new_ring]
         if metric_points is not None and shape_mode != "circle":
             measured_source = [metric_points[vertex] for vertex in analysis["rings"][ri]]
-            measured_ring = [_polyline_point(measured_source, t) for t in ring_samples[ri]]
+            point_fn = _catmull_rom_point if shape_mode == "smooth" else _polyline_point
+            measured_ring = [point_fn(measured_source, t) for t in ring_samples[ri]]
         new_lengths = _ring_lengths(measured_ring)
         shortest, longest = min(new_lengths), max(new_lengths)
         per_ring_spacing.append({"ring": ri, "min_segment_length": shortest,
@@ -545,10 +669,12 @@ def resample_mesh(points, faces, seed_edges, target_count, uv_sets=None,
         warnings.append("均匀间距按所选边环的弧长重采样，未受保护的原角点可能移动，原轮廓与 UV 插值会产生近似变化。")
     elif shape_mode == "circle":
         warnings.append("拟合圆形按各环的角度重采样，固定列保持对应，顶点会投影到各自的拟合圆。")
+    elif shape_mode == "smooth":
+        warnings.append("曲线平滑按各环的 3D 向心样条重采样，兼容椭圆与非共面截面，未受保护的原角点可能平滑过渡。")
     if shape_mode == "contour" and target > n and stats["spacing_ratio"] > 1.1:
-        warnings.append("原角点已固定且新增段已沿圆周分散；非整数倍增段或原边长不同仍会有宽窄差异，可使用均匀重采样模式。")
+        warnings.append("原角点已固定且新增段已沿圆周分散；非整数倍增段或原边长不同仍会有宽窄差异，可使用均匀重采样或曲线平滑模式。")
     if (shape_mode == "circle" and stats["spacing_limited_by_constraints"] or
-            constraints and shape_mode == "uniform" and stats["worst_spacing_ratio"] > 1.1):
+            constraints and shape_mode in ("uniform", "smooth") and stats["worst_spacing_ratio"] > 1.1):
         warnings.append("UV 接缝、材质边界或硬边会固定采样列，约束区间的整数分段可能限制间距均匀程度。")
     if preserve_uvs and analysis["caps"] and not transfer:
         warnings.append("端盖的 UV 边界和分岛已保留，内部插值可能随拓扑变化。")

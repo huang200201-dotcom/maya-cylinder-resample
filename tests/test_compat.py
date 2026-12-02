@@ -76,8 +76,14 @@ class RuntimeCompatibilityTests(unittest.TestCase):
         for year in range(2022, 2028):
             with self.subTest(year=year), maya_environment(str(year)) as cmds:
                 module = ui_module()
-                module.Session().make_window()
+                session = module.Session()
+                session.make_window()
                 self.assertIn("Maya " + str(year), cmds.window.call_args[1]["title"])
+                for preset in (4, 6, 8, 12, 16, 24, 32):
+                    self.assertIn("preset_{}".format(preset), session.controls)
+                self.assertIn("source_info", session.controls)
+                self.assertIn("shape_info", session.controls)
+                self.assertIn("mode_hint", session.controls)
 
     def test_show_rejects_unsupported_maya_before_touching_existing_ui(self):
         with maya_environment("2028") as cmds:
